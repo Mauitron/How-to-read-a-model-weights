@@ -1,4 +1,6 @@
 # How-to-read-a-model-weights
+<img width="1892" height="944" alt="recording-20260901-140752" src="https://github.com/user-attachments/assets/81f9c11d-6b9b-4f09-8df5-066ad67a6366" />
+
 ### Disclaimer: Gemini Neon was used to generate the code examples
 ### Add reference to external ML contexts/research
 ### format my writing and translate my research to fit the field.  
