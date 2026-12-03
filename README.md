@@ -17,7 +17,7 @@ you can read straight from a frozen model before a runtime ever touches it.
 I'm not writing this to argue, or to claim that a spatial geometric view
 is equal to a behavioral one. I'm sharing a practical way to read what is
 stored in the frozen weights, follow how tensors connect across the blocks, and
-show that all that traces back to the raw bytes. In the hopes it well be valuable
+show that all that traces back to the raw bytes. In the hopes it will be valuable
 to you.
 
 So, here's the thing.
@@ -72,12 +72,6 @@ That separation gives you three rules when reading the map:
 
 ### Why Angles? What Led Me to Build the Viewer
 
-(there is an likely error here, it does not affect the guide to build the 
-viewer. The 90 degree behavior is real, but I might have made a mistake.
-If i cannot tie it to individual weights, it is likely not something to
-care much about about, currently running tests and will update this 
-section when they are finished.)
-
 My starting point was simple: when a model isn't running, everything it knows
 has to sit somewhere in its weights. Looking at the arrays mechanically, and
 realizing inference must be a chain of offsets applied to a carried vector from
@@ -109,41 +103,61 @@ complete `gate_proj` rows across layers `0, 7, 15, 23` by `0.25x` and `4.0x`
 changed `0 / 16` nearest-token owners, whereas rotating them halfway toward
 `'ĠRust'` at constant norm changed all `16 / 16`.
 
-Two other mechanical observations while inspecting Qwen 3.5 0.8B pushed me the
-rest of the way toward building the spatial viewer I shared before:
+Along the way, I also ran into **two tempting static-inspection traps** that are
+worth calling out up front rather than hiding, because checking them against a
+control is what separated real structure from artifacts:
 
-1. **Weights step from layer to layer by `90 degrees + a small delta`:** When I
-   measured corresponding projection rows (`gate`, `up`, `QKV`, `Z`) from one
-   layer to the next, the angle consistently shifted by `90 degrees` plus or
-   minus a small signed delta (roughly `89° to 90°`, within a tight ~`2°` band).
-   Think of it mechanically like a physical ring indexing one quarter-turn per
-   layer, plus a small signed offset that carries the specific adjustment onto
-   the next axis. Whether the math says `90°` is expected in high dimensions is
-   not the point. Mechanically, it means moving from layer to layer isn't an
-   untraceable black-box scramble: it follows a deterministic, observable
-   stepping rule (`quarter-turn + signed delta`, paired with radius) that can be
-   understood causally and exploited directly, for instance by stepping a single
-   resident layer buffer in place from layer to layer instead of holding 18
-   separate linear layers as unrelated blobs.
-2. **Rotational activity concentrates late, especially around layer 18:** Qwen
-   3.5 0.8B is built from a repeating **3 linear-attention + 1 full-attention**
-   block pattern across its 24 layers (`0..2 -> 3`, `4..6 -> 7`, `8..10 -> 11`,
-   `12..14 -> 15`, `16..18 -> 19`, and `20..22 -> 23`). Watching both
-   token-matched gate angles and accumulated block deltas across those six
-   cycles, the directional shifts and norm buildup weren't spread evenly across
-   all layers: most of the heavy rotational shift concentrated around **layer
-   18** (the fifth `3 + 1` cycle, `16..18 -> 19`), right before the final
-   `20..23` block makes the large closing turn toward the output table.
+1. **The `90° + delta` illusion across same-index rows:** Early on, measuring
+   corresponding projection rows (`gate`, `up`, `Z`) from layer `0` to layer `1`
+   consistently gave angles near `90°` plus or minus a small delta (`89.3°` to
+   `90.1°`, `std < 2°`). Mechanically, it looked like a neat quarter-turn
+   stepping rule from layer to layer. Testing it against a **coordinate-shuffled
+   control** broke that interpretation: in `1,024` dimensions, *any* two
+   independent unit vectors already sit at `90.0° ± 1.8°`, and knowing you
+   turned `90° + delta` doesn't tell you *which* of the `1,022` perpendicular
+   directions to turn into without storing the full destination vector anyway.
+2. **Single-scalar overlap without stripping weight magnitude:** Pairing a
+   normalized token coordinate `u[t][i]` with a raw norm-folded scalar
+   `W[j, i] * (1 + gamma[i])` made unrelated tokens appear to share top
+   2-byte weights (such as layer `0`'s `gate_proj[5, 30]`). Stripping each
+   weight row's L2 magnitude erased those hits completely — row `5` was simply
+   an outlier at `2.42x` the median row norm, and a single scalar on its own has
+   no direction beyond `+` or `-`.
+
+Once I separated magnitude from direction **per vector (row or column)** and
+tested every claim against coordinate-shuffled controls, two real cross-layer
+patterns held up cleanly:
+
+1. **Cross-layer static wires (`write` column -> downstream `read` row):**
+   Normalizing producer write columns (`down_proj`, `out_proj`, `o_proj`) and
+   downstream norm-folded read rows (`gate_proj`, `up_proj`, attention inputs)
+   into unit directions reveals hundreds to thousands of causal pairs far above
+   the `5 / sqrt(H)` noise floor (`431x` to `2,652x` more wires than shuffled
+   controls, peaking at `|cos| = 0.855` where shuffled controls never clear
+   `6 / sqrt(H)`). Layers are not disconnected black boxes — their wiring is
+   directly readable in the frozen unit directions.
+2. **Rotational alignment into the vocabulary concentrates late (block 4 /
+   layer 18 onward):** Qwen 3.5 0.8B is built from a repeating **3
+   linear-attention + 1 full-attention** block pattern across its 24 layers
+   (`0..2 -> 3`, `4..6 -> 7`, `8..10 -> 11`, `12..14 -> 15`, `16..18 -> 19`, and
+   `20..22 -> 23`). In early layers (`L00`), unit `gate_proj` rows sit right at
+   the shuffled baseline against token embeddings (`0.11`); starting around
+   block `4` (`L16..L19`) and into the final block (`L20..L23`), token-matched
+   step angles tighten sharply (down to `72.37°` at `L23`), and individual unit
+   rows align directly with coherent token clusters (such as `L23 gate_proj`
+   row `841`, whose top 8 vocabulary neighbors out of `248,077` are all English
+   and Chinese variants of `"water"`).
 
 Put those pieces together and you can see why a flat tensor dump wasn't enough,
 and why a frozen spatial explorer makes sense structurally:
 
-- **Angle carries identity and membership**, and those frozen directions and
-  shared intersections are already sitting in the checkpoint file at rest.
-- **Layer transitions follow a deterministic mechanical step** (`90° + delta`
-  onto the next axis, while individual coordinates share superposed paths), so
-  structure across depth is something you can trace and index as a space rather
-  than treating layers as disconnected black boxes.
+- **Angle (at the vector level) carries identity and wiring**, and those frozen
+  unit directions and shared intersections are already sitting in the checkpoint
+  file at rest.
+- **Cross-layer structure is verifiable against shuffled controls** — static
+  `write -> read` wires connect blocks across depth, and late-layer rows align
+  back toward the vocabulary, without pretending isolated scalars or raw `90°`
+  orthogonality carry that signal.
 - **Live magnitude belongs to the runtime:** when a prompt executes, incoming
   magnitudes at shared intersections weight, damp, and rotate the resultant
   across that static structure.
@@ -481,31 +495,50 @@ No weights are copied per token, and no billion-edge adjacency list exists in
 RAM. Each weight remains one immutable byte span on disk, reachable from any
 token root through shared column `i`.
 
-You can also inspect how strongly a specific token's unit direction lines up
-with individual weights along their shared column. Token `t` has unit entry
-`u[t][i]` at column `i`. If the architecture places a per-column normalization
-scale vector directly before `W`, column `i` also has a stored scale value
-(`gamma[i]`, or `1 + gamma[i]` when the checkpoint stores zero-centered norm
-weights, as Qwen 3.5 does). Pairing `u[t][i]` with that scaled weight gives an
-exact static per-column relationship for `(t, j, i)` without copying the matrix.
+When you measure alignment across tensors, **separate magnitude from direction at
+the vector (row or column) level, not on isolated scalars**. A single 2-byte
+scalar `W[j, i]` is one coordinate, not a direction. If you pair a normalized
+token entry `u[t][i]` with a raw norm-folded weight `W[j, i] * (1 + gamma[i])`
+without dividing out the weight row's L2 norm, high-magnitude outlier rows
+(such as layer `0`'s `gate_proj` row `2` at `2.62x` median norm and row `5` at
+`2.42x` median norm) dominate unrelated tokens by sheer scale. Strip each row's
+L2 magnitude and those single-scalar overlaps vanish; a single coordinate alone
+cannot isolate a token out of `248,077` entries.
 
-When I ran that exact check across all `3,670,016` scalars of layer `0`'s
-`gate_proj.weight` in Qwen 3.5 0.8B, both `'ĠRust'` (`32671`) and `'Ġking'`
-(`11148`) had `gate_proj.weight[5, 30]` (at absolute file byte `537068196`) in
-their top eight individual weight relationships, while `'Ġwater'` (`2919`) and
-`'Ġking'` shared `gate_proj.weight[5, 166]` (at byte `537068468`). Two distinct
-token roots point to the exact same 2-byte address in the file; the weight
-lives once, and ownership is just a typed relationship to its coordinate.
+Once you strip magnitude **per vector** — normalizing each producer write column
+(`down_proj`, `out_proj`, `o_proj`) and each consumer read row (`gate_proj`,
+`up_proj`, attention inputs, after folding any preceding RMS norm `1 + gamma`)
+into a unit direction — two genuine static structures show up cleanly against
+coordinate-shuffled controls:
+
+1. **Cross-layer static wires (`write` column -> downstream `read` row):**
+   Dotting unit write columns of layer `L` against unit read rows of layer
+   `L + 1` (or deeper) over the shared `H`-slot bus reveals hundreds to
+   thousands of strong causal wires well above the `5 / sqrt(H)` random noise
+   floor (`0.15625` at `H = 1,024`), reaching `|cos| = 0.60` to `0.855` where
+   coordinate-shuffled controls produce `0` to `1` borderline hits.
+2. **Depth-dependent alignment to token directions:** In layer `0`, unit
+   `gate_proj` rows and `down_proj` columns sit right at the shuffled-control
+   baseline against token embeddings — early-layer MLP directions are diffuse.
+   In deeper layers (`L12` -> `L23`), unit weight directions rise sharply above
+   control and align directly with coherent token clusters. For example, taking
+   `layers.23.mlp.gate_proj.weight` **row `841`** (at byte `1188245480`, folded
+   L2 norm `0.6918`) and comparing its magnitude-stripped 1,024-way angle
+   against all `248,077` tokens in `embed_tokens.weight` returns **8 out of 8
+   "water" tokens** at the top (`'Ġwater'` `0.7304`, `'ĠWater'` `0.7053`,
+   `'Water'` `0.6573`, `'水'` `0.6336`, `'water'` `0.6307`, `'水的'` `0.5184`,
+   `'_water'` `0.5165`, `'ĠWATER'` `0.5150`). No single 2-byte scalar inside row
+   `841` points to `'Ġwater'` on its own; the whole row's angle does.
 
 Four structural rules to keep this trustworthy:
 
 1. **A shared index is a wiring slot, and ownership is shared rather than
-   exclusive.** Column `30` is where two arrays align by dimension, not a
-   dedicated "Rust/king feature." One token reaches many weights, and one
+   exclusive.** An axis index `i` is where two arrays align by dimension, not a
+   dedicated single-token feature. One token reaches many weights, and one
    weight or row intersection can participate in several token directions at
    once without collision.
 2. **Don't prune away diffuse mass; group it losslessly.** Even when the
-   strongest individual weights stand out clearly, `95%` of a token's static
+   strongest individual wires or rows stand out clearly, `95%` of a token's static
    contribution mass in layer `0` spans roughly `75%` of the matrix (`2,682` to
    `2,704` of `3,584` `gate_proj` rows), and assigning one permanent token label
    per unrotated row leaves common tokens with zero rows. Instead of dropping
@@ -618,32 +651,37 @@ already holds the identity-bearing directions and the shared intersections
 where paths meet, while a runtime supplies the live magnitudes that weight,
 damp, and rotate resultants across those intersections.
 
-## 7. Verify Cross-Tensor Addressing and the 90-Degree Step in Code
+## 7. Verify Cross-Layer Static Wires and Depth Alignment in Code
 
 The first script in Section 4 only touched `embed_tokens`. Here is a second
 standalone Python 3.10+ stdlib script (`inspect_across_layers.py`) so you can
-test the cross-tensor and cross-layer claims directly on the same checkpoint
-file in under 20 seconds, again with zero external packages.
+test the cross-layer and depth-alignment claims directly on the same checkpoint
+file with zero external packages and a coordinate-shuffled control on every
+check.
 
-It checks three things straight from the raw `BF16` bytes:
+It measures three things straight from the raw `BF16` bytes after stripping
+magnitude per row/column:
 
-1. **Cross-tensor individual weight addressing:** folds layer `0`'s
-   `post_attention_layernorm.weight` (`1 + gamma`) into all `3,670,016` scalars
-   of `layers.0.mlp.gate_proj.weight` and prints the exact `(row, col)@byte`
-   addresses aligned with `'ĠRust'` (`32671`) and `'Ġking'` (`11148`).
-2. **The `90 degrees + signed delta` layer step:** measures the exact angle
-   between corresponding rows of `layers.0` and `layers.1` across projection
-   families, and checks the local two-axis rule
-   `dest = sin(theta) * tangent + cos(theta) * source`.
+1. **Cross-layer static wires (`write` unit column -> downstream `read` unit
+   row):** folds the downstream `post_attention_layernorm.weight` (`1 + gamma`)
+   into each read row, normalizes both sides to unit vectors, and counts causal
+   pairs exceeding `5 / sqrt(H)` (`0.15625` for `H = 1,024`) across the first
+   `128` write columns against all `3,584` read rows, compared against a
+   coordinate-shuffled control.
+2. **Unit weight directions vs. probe tokens by depth:** measures the peak
+   cosine between unit `gate_proj` rows and the eight probe tokens at layers
+   `0`, `12`, and `23`, compared against shuffled coordinates — showing that
+   layer `0` sits at the random baseline while layer `23` aligns strongly.
 3. **Depth behavior across Qwen's six `3 linear + 1 full` blocks:** follows
-   token-matched `gate_proj` directions across all 24 layers to show where the
-   step angle tightens around layer `18` (`L16..L18 -> L19`).
+   token-matched `gate_proj` unit directions across all 24 layers to show where
+   the step angle tightens around block `4` (`L16..L19`) and block `5`
+   (`L20..L23`).
 
 ```python
-import heapq
 import json
 import math
 from operator import mul
+import random
 import struct
 import sys
 
@@ -656,119 +694,138 @@ def open_safetensors(file):
     return 8 + header_size, header
 
 
-def read_row_f32(file, payload, desc, row):
-    cols = desc["shape"][-1] if len(desc["shape"]) > 1 else desc["shape"][0]
-    dtype = desc["dtype"]
-    bpe = 2 if dtype == "BF16" else 4
-    offset = payload + desc["data_offsets"][0] + row * cols * bpe
-    file.seek(offset)
-    raw = file.read(cols * bpe)
+def decode_f32(raw, dtype, count):
     if dtype == "F32":
-        return offset, bpe, struct.unpack(f"<{cols}f", raw)
-    expanded = bytearray(4 * cols)
+        return struct.unpack(f"<{count}f", raw)
+    expanded = bytearray(4 * count)
     expanded[2::4] = raw[0::2]
     expanded[3::4] = raw[1::2]
-    return offset, bpe, struct.unpack(f"<{cols}f", expanded)
+    return struct.unpack(f"<{count}f", expanded)
 
 
-def read_matrix_units(file, payload, desc):
-    rows, cols = desc["shape"]
-    dtype = desc["dtype"]
-    bpe = 2 if dtype == "BF16" else 4
-    file.seek(payload + desc["data_offsets"][0])
-    out = []
-    for _ in range(rows):
-        raw = file.read(cols * bpe)
-        if dtype == "F32":
-            vals = struct.unpack(f"<{cols}f", raw)
-        else:
-            expanded = bytearray(4 * cols)
-            expanded[2::4] = raw[0::2]
-            expanded[3::4] = raw[1::2]
-            vals = struct.unpack(f"<{cols}f", expanded)
-        length = math.hypot(*vals)
-        if length > 0 and math.isfinite(length):
-            inv = 1.0 / length
-            out.append(tuple(x * inv for x in vals))
-        else:
-            out.append(None)
-    return out
+def read_row_f32(file, payload, desc, row):
+    cols = desc["shape"][-1] if len(desc["shape"]) > 1 else desc["shape"][0]
+    bpe = 2 if desc["dtype"] == "BF16" else 4
+    offset = payload + desc["data_offsets"][0] + row * cols * bpe
+    file.seek(offset)
+    return offset, bpe, decode_f32(file.read(cols * bpe), desc["dtype"], cols)
 
 
 def unit(v):
-    inv = 1.0 / math.hypot(*v)
+    length = math.hypot(*v)
+    if length <= 0 or not math.isfinite(length):
+        return None
+    inv = 1.0 / length
     return tuple(x * inv for x in v)
+
+
+def read_unit_rows(file, payload, desc, gamma=None):
+    rows, cols = desc["shape"]
+    bpe = 2 if desc["dtype"] == "BF16" else 4
+    base = payload + desc["data_offsets"][0]
+    file.seek(base)
+    raw = file.read(rows * cols * bpe)
+    mv = memoryview(raw)
+    step = cols * bpe
+    out = []
+    for r in range(rows):
+        vals = decode_f32(mv[r * step : (r + 1) * step], desc["dtype"], cols)
+        if gamma is not None:
+            vals = tuple(w * g for w, g in zip(vals, gamma))
+        out.append(unit(vals))
+    return base, bpe, out
+
+
+def read_unit_cols(file, payload, desc, max_cols):
+    rows, cols = desc["shape"]
+    take = min(cols, max_cols)
+    bpe = 2 if desc["dtype"] == "BF16" else 4
+    base = payload + desc["data_offsets"][0]
+    file.seek(base)
+    raw = file.read(rows * cols * bpe)
+    mv = memoryview(raw)
+    step = cols * bpe
+    mat = [decode_f32(mv[r * step : (r + 1) * step], desc["dtype"], cols) for r in range(rows)]
+    out = []
+    for c in range(take):
+        col = tuple(mat[r][c] for r in range(rows))
+        out.append(unit(col))
+    return base, bpe, out
+
+
+def scan_wires(writes, reads, floor):
+    above = 0
+    best = (0.0, -1, -1)
+    for wi, wv in enumerate(writes):
+        if wv is None:
+            continue
+        for ri, rv in enumerate(reads):
+            if rv is None:
+                continue
+            c = dot(wv, rv)
+            ac = abs(c)
+            if ac > abs(best[0]):
+                best = (c, wi, ri)
+            if ac >= floor:
+                above += 1
+    return above, best
 
 
 def verify(path):
     p = "model.language_model."
+    rng = random.Random(42)
     with open(path, "rb") as f:
         payload, h = open_safetensors(f)
         emb = h[p + "embed_tokens.weight"]
-        norm0 = h[p + "layers.0.post_attention_layernorm.weight"]
-        gate0 = h[p + "layers.0.mlp.gate_proj.weight"]
+        H = emb["shape"][1]
+        floor = 5.0 / math.sqrt(H)
 
-        seeds = [(32671, "Rust"), (11148, "king")]
-        seed_dirs = [unit(read_row_f32(f, payload, emb, tid)[2]) for tid, _ in seeds]
-        gamma0 = [1.0 + g for g in read_row_f32(f, payload, norm0, 0)[2]]
-        rows, _ = gate0["shape"]
-        top = [[] for _ in seeds]
-        for r in range(rows):
-            row_off, bpe, vals = read_row_f32(f, payload, gate0, r)
-            for c, w in enumerate(vals):
-                folded = w * gamma0[c]
-                byte_addr = row_off + c * bpe
-                for idx, u in enumerate(seed_dirs):
-                    contrib = u[c] * folded
-                    item = (abs(contrib), -r, -c, contrib, byte_addr)
-                    heap = top[idx]
-                    if len(heap) < 8:
-                        heapq.heappush(heap, item)
-                    elif item > heap[0]:
-                        heapq.heapreplace(heap, item)
-
-        print("1. CROSS-TENSOR INDIVIDUAL WEIGHTS (layers.0.mlp.gate_proj.weight)")
-        for (_, name), heap in zip(seeds, top):
-            entries = sorted(heap, reverse=True)
-            formatted = ", ".join(
-                f"({-r},{-c})@{addr}" for _, r, c, _, addr in entries[:6]
-            )
-            print(f"  {name:<4} top scalars: {formatted}")
-
-        print("\n2. LAYER 0 -> LAYER 1 ROW ANGLES (90 degrees + signed delta)")
-        for label, suffix in [
-            ("mlp.gate_proj", "mlp.gate_proj.weight"),
-            ("mlp.up_proj", "mlp.up_proj.weight"),
-            ("linear_attn.in_proj_z", "linear_attn.in_proj_z.weight"),
-        ]:
-            u0 = read_matrix_units(f, payload, h[f"{p}layers.0.{suffix}"])
-            u1 = read_matrix_units(f, payload, h[f"{p}layers.1.{suffix}"])
-            angles, tan_cos = [], []
-            for a, b in zip(u0, u1):
-                if a is None or b is None:
-                    continue
-                c_val = max(-1.0, min(1.0, dot(a, b)))
-                angles.append(math.degrees(math.acos(c_val)))
-                t_raw = tuple(bv - c_val * av for av, bv in zip(a, b))
-                t_len = math.hypot(*t_raw)
-                if t_len > 0:
-                    tan_cos.append(dot(b, tuple(x / t_len for x in t_raw)))
-            mean_a = sum(angles) / len(angles)
-            std_a = math.sqrt(sum((x - mean_a) ** 2 for x in angles) / len(angles))
-            mean_tc = sum(tan_cos) / len(tan_cos)
+        print(f"1. CROSS-LAYER STATIC WIRES (first 128 write cols x all read rows, |cos| >= 5/sqrt({H}) = {floor:.5f})")
+        wire_pairs = [
+            ("L00 down -> L01 gate", "layers.0.mlp.down_proj.weight", "layers.1.mlp.gate_proj.weight", "layers.1.post_attention_layernorm.weight"),
+            ("L00 out  -> L01 gate", "layers.0.linear_attn.out_proj.weight", "layers.1.mlp.gate_proj.weight", "layers.1.post_attention_layernorm.weight"),
+            ("L12 down -> L13 gate", "layers.12.mlp.down_proj.weight", "layers.13.mlp.gate_proj.weight", "layers.13.post_attention_layernorm.weight"),
+            ("L22 down -> L23 gate", "layers.22.mlp.down_proj.weight", "layers.23.mlp.gate_proj.weight", "layers.23.post_attention_layernorm.weight"),
+        ]
+        for label, w_key, r_key, g_key in wire_pairs:
+            _, _, writes = read_unit_cols(f, payload, h[p + w_key], 128)
+            gamma = tuple(1.0 + g for g in read_row_f32(f, payload, h[p + g_key], 0)[2])
+            r_base, r_bpe, reads = read_unit_rows(f, payload, h[p + r_key], gamma)
+            real_n, (best_c, best_w, best_r) = scan_wires(writes, reads, floor)
+            shuf_writes = []
+            for wv in writes:
+                arr = list(wv)
+                rng.shuffle(arr)
+                shuf_writes.append(tuple(arr))
+            ctrl_n, (ctrl_c, _, _) = scan_wires(shuf_writes, reads, floor)
+            row_addr = r_base + best_r * H * r_bpe
             print(
-                f"  {label:<22} rows={len(angles):>4}  "
-                f"mean={mean_a:6.3f} deg  std={std_a:5.3f} deg  "
-                f"delta_from_90={mean_a - 90.0:+.3f} deg  "
-                f"cos(tangent, dest)={mean_tc:.6f}"
+                f"  {label}: real={real_n:4d} wires (max w{best_w}->r{best_r}@{row_addr} cos={best_c:+.3f})"
+                f" | shuffled={ctrl_n:2d} (max |cos|={abs(ctrl_c):.3f})"
+            )
+
+        print("\n2. UNIT WEIGHT DIRECTIONS VS PROBE TOKENS BY DEPTH (with shuffled control)")
+        probe_ids = [32671, 11751, 2919, 11148, 59218, 24822, 22984, 35202]
+        probe_dirs = [unit(read_row_f32(f, payload, emb, tid)[2]) for tid in probe_ids]
+        for layer in (0, 12, 23):
+            gamma = tuple(1.0 + g for g in read_row_f32(f, payload, h[f"{p}layers.{layer}.post_attention_layernorm.weight"], 0)[2])
+            _, _, mat = read_unit_rows(f, payload, h[f"{p}layers.{layer}.mlp.gate_proj.weight"], gamma)
+            real_best = [max(dot(td, u) for u in mat if u is not None) for td in probe_dirs]
+            shuf_dirs = []
+            for td in probe_dirs:
+                arr = list(td)
+                rng.shuffle(arr)
+                shuf_dirs.append(tuple(arr))
+            ctrl_best = [max(dot(sd, u) for u in mat if u is not None) for sd in shuf_dirs]
+            print(
+                f"  L{layer:02d} gate_proj: mean max-cos={sum(real_best)/len(real_best):.4f} (peak {max(real_best):.4f})"
+                f" | shuffled={sum(ctrl_best)/len(ctrl_best):.4f} (peak {max(ctrl_best):.4f})"
             )
 
         print("\n3. TOKEN-MATCHED GATE STEP ANGLES ACROSS 3+1 BLOCKS")
-        probe_ids = [32671, 11751, 2919, 11148, 59218, 24822, 22984, 35202]
-        probe_dirs = [unit(read_row_f32(f, payload, emb, tid)[2]) for tid in probe_ids]
         layer_best = []
         for layer in range(24):
-            mat = read_matrix_units(f, payload, h[f"{p}layers.{layer}.mlp.gate_proj.weight"])
+            _, _, mat = read_unit_rows(f, payload, h[f"{p}layers.{layer}.mlp.gate_proj.weight"])
             layer_best.append([
                 max((u for u in mat if u is not None), key=lambda u: dot(td, u))
                 for td in probe_dirs
@@ -801,14 +858,16 @@ Running `python3 inspect_across_layers.py model.safetensors` on Qwen 3.5 0.8B
 prints:
 
 ```text
-1. CROSS-TENSOR INDIVIDUAL WEIGHTS (layers.0.mlp.gate_proj.weight)
-  Rust top scalars: (5,30)@537068196, (87,977)@537238026, (1004,54)@539114196, (149,157)@537363362, (1523,1002)@540179004, (550,1002)@538186300
-  king top scalars: (5,166)@537068468, (5,5)@537068146, (42,5)@537143922, (59,166)@537179060, (2,5)@537062002, (5,30)@537068196
+1. CROSS-LAYER STATIC WIRES (first 128 write cols x all read rows, |cos| >= 5/sqrt(1024) = 0.15625)
+  L00 down -> L01 gate: real= 425 wires (max w89->r47@580264584 cos=-0.596) | shuffled= 0 (max |cos|=0.137)
+  L00 out  -> L01 gate: real= 420 wires (max w56->r37@580244104 cos=+0.455) | shuffled= 1 (max |cos|=0.163)
+  L12 down -> L13 gate: real= 953 wires (max w108->r217@746649320 cos=-0.608) | shuffled= 0 (max |cos|=0.153)
+  L22 down -> L23 gate: real=1868 wires (max w48->r487@1187520488 cos=+0.775) | shuffled= 1 (max |cos|=0.164)
 
-2. LAYER 0 -> LAYER 1 ROW ANGLES (90 degrees + signed delta)
-  mlp.gate_proj          rows=3584  mean=89.339 deg  std=1.987 deg  delta_from_90=-0.661 deg  cos(tangent, dest)=0.999333
-  mlp.up_proj            rows=3584  mean=90.067 deg  std=1.916 deg  delta_from_90=+0.067 deg  cos(tangent, dest)=0.999441
-  linear_attn.in_proj_z  rows=2048  mean=90.075 deg  std=1.808 deg  delta_from_90=+0.075 deg  cos(tangent, dest)=0.999502
+2. UNIT WEIGHT DIRECTIONS VS PROBE TOKENS BY DEPTH (with shuffled control)
+  L00 gate_proj: mean max-cos=0.1105 (peak 0.1276) | shuffled=0.1133 (peak 0.1226)
+  L12 gate_proj: mean max-cos=0.1138 (peak 0.1201) | shuffled=0.1066 (peak 0.1193)
+  L23 gate_proj: mean max-cos=0.3098 (peak 0.7304) | shuffled=0.1065 (peak 0.1307)
 
 3. TOKEN-MATCHED GATE STEP ANGLES ACROSS 3+1 BLOCKS
   block 0 (L00->L01->L02->L03(full)):  steps =  87.38 deg,  88.01 deg,  86.83 deg  (mean  87.41 deg)
@@ -819,19 +878,31 @@ prints:
   block 5 (L20->L21->L22->L23(full)):  steps =  82.97 deg,  82.65 deg,  72.37 deg  (mean  79.33 deg)
 ```
 
-All three mechanical patterns show up directly in the numbers:
+All three patterns hold up cleanly against the shuffled controls:
 
-- **Shared byte addresses:** `'ĠRust'` ranks `(5, 30)` at file byte `537068196`
-  first out of `3,670,016` scalars, and `'Ġking'` hits that exact same
-  `(5, 30)@537068196` scalar sixth.
-- **Quarter-turn stepping:** Every tested projection family steps from layer `0`
-  to layer `1` by `90 degrees` plus a small signed delta (`-0.661°`, `+0.067°`,
-  `+0.075°`, with `std` under `2°`), and the orthogonal tangent axis captures
-  over `0.9993` cosine with the destination row.
-- **The shift around layer 18:** Blocks `0` through `3` (`L00..L15`) hold steady
-  between `87.4°` and `88.8°`, then **block 4 (`L16 -> L17 -> L18 -> L19`)**
-  drops sharply to `82.54°` and `82.88°` (mean `83.83°`), followed by the final
-  `72.37°` turn into full-attention layer `23`.
+- **Real cross-layer static wires:** Even on just the first `128` write columns,
+  trained unit directions produce `420` to `1,868` wires above `5 / sqrt(1,024)`
+  (peaking at `cos = +0.775` for `L22 down col 48 -> L23 gate row 487` at byte
+  `1187520488`), while coordinate-shuffled controls produce `0` to `1`
+  borderline hits (`max |cos| <= 0.164`). Scanning all `3,584 x 3,584` pairs in
+  compiled code yields `2,154` wires for `L00 -> L01` (`431x` control, max
+  `0.625`) and `18,562` wires for `L12 -> L13` (`2,652x` control, max `0.855`),
+  with zero shuffled pairs reaching `6 / sqrt(H)`.
+- **Why controls matter:** In `1,024` dimensions, any two independent unit
+  vectors already sit near `90 degrees ± 1.8 degrees`. Comparing same-index rows
+  across `L00 -> L01` without a control just measures high-dimensional
+  orthogonality (`89.3°–90.1°` real vs `90.0°` shuffled). Checking against
+  shuffled coordinates separates that geometric baseline from real trained
+  alignment.
+- **The depth shift into the vocabulary space:** At `L00`, `gate_proj` unit
+  directions sit right at the shuffled baseline against token embeddings
+  (`0.1105` vs `0.1133`), and blocks `0` through `3` (`L00..L15`) hold steady
+  between `87.4°` and `88.8°`. Starting in **block 4 (`L16..L19`)** the step
+  angles tighten sharply (`82.54°`, `82.88°`), dropping to `72.37°` into
+  full-attention layer `23`, where `gate_proj` unit rows jump to `0.3098` mean
+  max-cosine (`0.7304` peak on row `841` -> `'Ġwater'`, whose top 8 vocabulary
+  neighbors are all English and Chinese variants of "water") against the probe
+  tokens (`3x` to `6x` above the shuffled baseline).
 
 ## 8. What You Could Try Next
 
