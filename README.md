@@ -72,6 +72,9 @@ That separation gives you three rules when reading the map:
 
 ### Why Angles? What Led Me to Build the Viewer
 
+(there is an error here, the angles are tied to individual weights, which
+is why the 90 degree point is valid. this section will be rewritten)
+
 My starting point was simple: when a model isn't running, everything it knows
 has to sit somewhere in its weights. Looking at the arrays mechanically, and
 realizing inference must be a chain of offsets applied to a carried vector from
