@@ -72,8 +72,11 @@ That separation gives you three rules when reading the map:
 
 ### Why Angles? What Led Me to Build the Viewer
 
-(there is an error here, the angles are tied to individual weights, which
-is why the 90 degree point is valid. this section will be rewritten)
+(there is an likely error here, it does not affect the guide to build the 
+viewer. The 90 degree behavior is real, but I might have made a mistake.
+If i cannot tie it to individual weights, it is likely not something to
+care much about about, currently running tests and will update this 
+section when they are finished.)
 
 My starting point was simple: when a model isn't running, everything it knows
 has to sit somewhere in its weights. Looking at the arrays mechanically, and
